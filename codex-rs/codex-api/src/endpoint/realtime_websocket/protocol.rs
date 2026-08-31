@@ -75,7 +75,10 @@ pub(super) enum RealtimeOutboundMessage {
     #[serde(rename = "session.close")]
     SessionClose,
     #[serde(rename = "response.create")]
-    ResponseCreate,
+    ResponseCreate {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        event_id: Option<String>,
+    },
     #[serde(rename = "session.update")]
     SessionUpdate { session: SessionUpdateSession },
     #[serde(rename = "session.update")]

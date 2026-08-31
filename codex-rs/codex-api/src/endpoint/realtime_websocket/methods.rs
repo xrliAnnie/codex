@@ -382,8 +382,18 @@ impl RealtimeWebsocketWriter {
     }
 
     pub async fn send_response_create(&self) -> Result<(), ApiError> {
-        self.send_json(&RealtimeOutboundMessage::ResponseCreate)
+        self.send_json(&RealtimeOutboundMessage::ResponseCreate { event_id: None })
             .await
+    }
+
+    pub async fn send_response_create_with_event_id(
+        &self,
+        event_id: String,
+    ) -> Result<(), ApiError> {
+        self.send_json(&RealtimeOutboundMessage::ResponseCreate {
+            event_id: Some(event_id),
+        })
+        .await
     }
 
     pub async fn send_session_update(
@@ -652,6 +662,7 @@ impl RealtimeWebsocketEvents {
             | RealtimeEvent::ConversationItemDone { .. }
             | RealtimeEvent::NoopRequested(_)
             | RealtimeEvent::ConversationItemAdded(_)
+            | RealtimeEvent::CreateRejected { .. }
             | RealtimeEvent::Error(_) => {}
         }
         truncate_active_transcript(&mut active_transcript.entries);
@@ -1203,6 +1214,7 @@ mod tests {
     use super::*;
     use crate::endpoint::realtime_websocket::protocol::RealtimeTranscriptEntry;
     use crate::provider::RetryConfig;
+    use codex_protocol::protocol::REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX;
     use codex_protocol::protocol::RealtimeHandoffRequested;
     use codex_protocol::protocol::RealtimeInputAudioSpeechStarted;
     use codex_protocol::protocol::RealtimeNoopRequested;
@@ -1214,6 +1226,7 @@ mod tests {
     use codex_protocol::protocol::RealtimeVoice;
     use http::HeaderValue;
     use http::StatusCode;
+    use http::header::AUTHORIZATION;
     use pretty_assertions::assert_eq;
     use serde_json::Value;
     use serde_json::json;
@@ -1223,6 +1236,7 @@ mod tests {
     use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::Message;
     use tungstenite::protocol::CloseFrame;
+    use uuid::Uuid;
 
     #[test]
     fn parse_session_updated_event() {
@@ -1363,6 +1377,36 @@ mod tests {
             }]
         );
         assert_eq!(events.take_transcript_tail().await, vec![]);
+    }
+
+    #[tokio::test]
+    async fn create_rejection_is_a_transcript_state_noop() {
+        let (_tx_message, rx_message) = async_channel::unbounded();
+        let events = RealtimeWebsocketEvents {
+            rx_message,
+            pending_events: Arc::new(Mutex::new(VecDeque::new())),
+            transcript_state: RealtimeTranscriptState::default(),
+            event_parser: RealtimeEventParser::RealtimeV2,
+            is_closed: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut transcript = RealtimeEvent::InputTranscriptDelta(RealtimeTranscriptDelta {
+            delta: "keep me".to_string(),
+        });
+        events.update_active_transcript(&mut transcript).await;
+        let mut rejection = RealtimeEvent::CreateRejected {
+            client_event_id: Some("recovery-123".to_string()),
+            message: "active response".to_string(),
+        };
+        events.update_active_transcript(&mut rejection).await;
+
+        assert_eq!(
+            events.take_transcript_tail().await,
+            vec![RealtimeTranscriptEntry {
+                role: "user".to_string(),
+                text: "keep me".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]
@@ -1924,6 +1968,198 @@ mod tests {
                 response_id: Some("resp_created_1".to_string())
             }))
         );
+    }
+
+    #[test]
+    fn response_create_serializes_legacy_and_correlated_frames() {
+        assert_eq!(
+            serde_json::to_value(RealtimeOutboundMessage::ResponseCreate { event_id: None })
+                .expect("legacy response.create should serialize"),
+            json!({"type": "response.create"})
+        );
+        assert_eq!(
+            serde_json::to_value(RealtimeOutboundMessage::ResponseCreate {
+                event_id: Some("recovery-123".to_string()),
+            })
+            .expect("correlated response.create should serialize"),
+            json!({"type": "response.create", "event_id": "recovery-123"})
+        );
+    }
+
+    #[test]
+    fn parse_realtime_v2_active_response_rejection_preserves_event_id() {
+        let payload = json!({
+            "type": "error",
+            "error": {
+                "message": "Conversation already has an active response in progress: resp_123",
+                "event_id": "recovery-123"
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            parse_realtime_event(payload.as_str(), RealtimeEventParser::RealtimeV2),
+            Some(RealtimeEvent::CreateRejected {
+                client_event_id: Some("recovery-123".to_string()),
+                message: "Conversation already has an active response in progress: resp_123"
+                    .to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn parse_realtime_v2_unrelated_error_remains_fatal() {
+        let payload = json!({
+            "type": "error",
+            "error": {
+                "message": "upstream failed",
+                "event_id": "recovery-123"
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            parse_realtime_event(payload.as_str(), RealtimeEventParser::RealtimeV2),
+            Some(RealtimeEvent::Error("upstream failed".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "manual true-upstream probe; requires OPENAI_API_KEY"]
+    async fn realtime_recovery_rejection_event_id_probe() {
+        async fn next_raw_text(events: &RealtimeWebsocketEvents) -> String {
+            loop {
+                let message =
+                    tokio::time::timeout(Duration::from_secs(30), events.rx_message.recv())
+                        .await
+                        .expect("I5_INCONCLUSIVE: timed out waiting for an upstream frame")
+                        .expect("I5_INCONCLUSIVE: upstream frame channel closed")
+                        .expect("I5_INCONCLUSIVE: upstream websocket read failed");
+                if let Message::Text(text) = message {
+                    return text.to_string();
+                }
+            }
+        }
+
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .expect("OPENAI_API_KEY is required for the manual I5 probe");
+        let model = std::env::var("FLY_2159_REALTIME_MODEL")
+            .unwrap_or_else(|_| "gpt-realtime-1.5".to_string());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {api_key}"))
+                .expect("OPENAI_API_KEY should form a valid authorization header"),
+        );
+        let provider = Provider {
+            name: "fly-2159-i5-probe".to_string(),
+            base_url: "https://api.openai.com/v1".to_string(),
+            query_params: Some(HashMap::new()),
+            headers,
+            retry: RetryConfig {
+                max_attempts: 0,
+                base_delay: Duration::from_millis(1),
+                retry_429: false,
+                retry_5xx: false,
+                retry_transport: false,
+            },
+            stream_idle_timeout: Duration::from_secs(30),
+        };
+        let connection = RealtimeWebsocketClient::new(provider)
+            .connect(
+                RealtimeSessionConfig {
+                    instructions: "Answer user messages directly.".to_string(),
+                    initial_items: Vec::new(),
+                    delegation_ack_filler: None,
+                    model: Some(model),
+                    session_id: Some(format!("fly-2159-i5-{}", Uuid::new_v4())),
+                    event_parser: RealtimeEventParser::RealtimeV2,
+                    session_mode: RealtimeSessionMode::Conversational,
+                    output_modality: RealtimeOutputModality::Text,
+                    voice: RealtimeVoice::Marin,
+                },
+                HeaderMap::new(),
+                HeaderMap::new(),
+            )
+            .await
+            .expect("I5_INCONCLUSIVE: failed to connect to true upstream");
+        let writer = connection.writer();
+        let events = connection.events();
+
+        loop {
+            let raw = next_raw_text(&events).await;
+            eprintln!("I5_RESPONSE_FRAME {raw}");
+            let value: Value = serde_json::from_str(&raw).expect("upstream frame should be JSON");
+            if value["type"] == "session.updated" {
+                break;
+            }
+        }
+
+        writer
+            .send_conversation_item_create(
+                "Count slowly from one to one hundred, spelling every number in full.".to_string(),
+                ConversationTextRole::User,
+            )
+            .await
+            .expect("I5_INCONCLUSIVE: failed to send probe conversation item");
+
+        let first_event_id = format!("recovery-probe-first-{}", Uuid::new_v4());
+        let second_event_id = format!("recovery-probe-second-{}", Uuid::new_v4());
+        eprintln!(
+            "I5_REQUEST_FRAME {}",
+            json!({"type": "response.create", "event_id": first_event_id})
+        );
+        writer
+            .send_response_create_with_event_id(first_event_id)
+            .await
+            .expect("I5_INCONCLUSIVE: failed to send first response.create");
+
+        loop {
+            let raw = next_raw_text(&events).await;
+            eprintln!("I5_RESPONSE_FRAME {raw}");
+            let value: Value = serde_json::from_str(&raw).expect("upstream frame should be JSON");
+            if value["type"] == "response.created" {
+                break;
+            }
+            assert_ne!(
+                value["type"], "error",
+                "I5_INCONCLUSIVE: first response.create was rejected before response.created"
+            );
+        }
+
+        eprintln!(
+            "I5_REQUEST_FRAME {}",
+            json!({"type": "response.create", "event_id": second_event_id})
+        );
+        writer
+            .send_response_create_with_event_id(second_event_id.clone())
+            .await
+            .expect("I5_INCONCLUSIVE: failed to send second response.create");
+
+        loop {
+            let raw = next_raw_text(&events).await;
+            eprintln!("I5_RESPONSE_FRAME {raw}");
+            let value: Value = serde_json::from_str(&raw).expect("upstream frame should be JSON");
+            if value["type"] == "error"
+                && value["error"]["message"].as_str().is_some_and(|message| {
+                    message.starts_with(REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX)
+                })
+            {
+                assert_eq!(
+                    value["error"]["event_id"].as_str(),
+                    Some(second_event_id.as_str()),
+                    "I5_FAIL_AND_REDESIGN: active-response rejection did not preserve the rejected client event id"
+                );
+                eprintln!("I5_PASS event_id={second_event_id}");
+                break;
+            }
+            assert_ne!(
+                value["type"], "response.done",
+                "I5_INCONCLUSIVE: first response completed before an active-response rejection was observed"
+            );
+        }
+
+        writer.close().await.expect("probe websocket should close");
     }
 
     #[test]

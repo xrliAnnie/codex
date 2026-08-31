@@ -1485,6 +1485,11 @@ impl MessageProcessor {
                     .thread_realtime_append_speech(&request_id, params)
                     .await
             }
+            ClientRequest::ThreadRealtimeCreateResponse { params, .. } => {
+                self.turn_processor
+                    .thread_realtime_create_response(&request_id, params)
+                    .await
+            }
             ClientRequest::ThreadRealtimeStop { params, .. } => {
                 self.turn_processor
                     .thread_realtime_stop(&request_id, params)

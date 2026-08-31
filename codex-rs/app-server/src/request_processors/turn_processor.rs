@@ -303,6 +303,16 @@ impl TurnRequestProcessor {
             .map(|response| response.map(Into::into))
     }
 
+    pub(crate) async fn thread_realtime_create_response(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadRealtimeCreateResponseParams,
+    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.thread_realtime_create_response_inner(request_id, params)
+            .await
+            .map(|response| response.map(Into::into))
+    }
+
     pub(crate) async fn thread_realtime_stop(
         &self,
         request_id: &ConnectionRequestId,
@@ -1362,6 +1372,31 @@ impl TurnRequestProcessor {
             ))
         })?;
         Ok(Some(ThreadRealtimeAppendSpeechResponse::default()))
+    }
+
+    async fn thread_realtime_create_response_inner(
+        &self,
+        request_id: &ConnectionRequestId,
+        params: ThreadRealtimeCreateResponseParams,
+    ) -> Result<Option<ThreadRealtimeCreateResponseResponse>, JSONRPCErrorError> {
+        let Some((_, thread)) = self
+            .prepare_realtime_conversation_thread(request_id, &params.thread_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.submit_core_op(
+            request_id,
+            thread.as_ref(),
+            Op::RealtimeConversationCreateResponse,
+        )
+        .await
+        .map_err(|err| {
+            internal_error(format!(
+                "failed to request realtime conversation response: {err}"
+            ))
+        })?;
+        Ok(Some(ThreadRealtimeCreateResponseResponse::default()))
     }
 
     async fn thread_realtime_stop_inner(

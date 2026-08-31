@@ -49,6 +49,7 @@ use codex_protocol::protocol::ConversationTextRole;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX;
 use codex_protocol::protocol::RealtimeConversationClosedEvent;
 use codex_protocol::protocol::RealtimeConversationRealtimeEvent;
 use codex_protocol::protocol::RealtimeConversationSdpEvent;
@@ -79,6 +80,7 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
+use uuid::Uuid;
 
 mod bem;
 mod existing_call;
@@ -109,8 +111,7 @@ const REALTIME_V2_HANDOFF_COMPLETE_ACKNOWLEDGEMENT: &str =
     "Background agent finished. Use the preceding [BACKEND] messages as the result.";
 const REALTIME_V2_STEER_ACKNOWLEDGEMENT: &str =
     "This was sent to steer the previous background agent task.";
-const REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX: &str =
-    "Conversation already has an active response in progress:";
+const MAX_OUTSTANDING_RECOVERY_CREATES: usize = 4;
 const REALTIME_SESSION_ENDED_HANDOFF_INSTRUCTION: &str = "The user just ended their realtime session. Here is the remaining handoff/transcript tail. You probably do not have to do anything; acknowledge the handoff unless the transcript itself asks for something.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +353,7 @@ enum RealtimeOutbound {
     HandoffCompleteAck {
         handoff_id: String,
     },
+    CreateResponseOnce,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -364,6 +366,7 @@ struct OutputAudioState {
 struct RealtimeResponseCreateQueue {
     active_default_response: bool,
     pending_create: bool,
+    outstanding_recovery_ids: Vec<String>,
 }
 
 impl RealtimeResponseCreateQueue {
@@ -388,12 +391,19 @@ impl RealtimeResponseCreateQueue {
         writer: &RealtimeWebsocketWriter,
         reason: &str,
     ) -> anyhow::Result<()> {
-        self.active_default_response = false;
-        if !self.pending_create {
+        if !self.mark_finished_state() {
             return Ok(());
         }
-        self.pending_create = false;
         self.send_create_now(writer, reason).await
+    }
+
+    fn mark_finished_state(&mut self) -> bool {
+        self.active_default_response = false;
+        if !self.pending_create {
+            return false;
+        }
+        self.pending_create = false;
+        true
     }
 
     async fn send_create_now(
@@ -414,6 +424,74 @@ impl RealtimeResponseCreateQueue {
         }
         self.active_default_response = true;
         Ok(())
+    }
+
+    async fn create_once_if_idle(
+        &mut self,
+        writer: &RealtimeWebsocketWriter,
+    ) -> anyhow::Result<()> {
+        if self.active_default_response {
+            debug!("skipping recovery response.create while a response is active");
+            return Ok(());
+        }
+        if !self.can_create_recovery() {
+            warn!("skipping recovery response.create at outstanding correlation cap");
+            return Ok(());
+        }
+
+        let event_id = format!("recovery-{}", Uuid::new_v4());
+        writer
+            .send_response_create_with_event_id(event_id.clone())
+            .await
+            .map_err(anyhow::Error::from)?;
+        self.note_recovery_sent(event_id);
+        Ok(())
+    }
+
+    fn can_create_recovery(&self) -> bool {
+        !self.active_default_response
+            && self.outstanding_recovery_ids.len() < MAX_OUTSTANDING_RECOVERY_CREATES
+    }
+
+    fn note_recovery_sent(&mut self, event_id: String) {
+        self.outstanding_recovery_ids.push(event_id);
+        self.active_default_response = true;
+    }
+
+    fn take_rejected_recovery(&mut self, client_event_id: Option<&str>) -> bool {
+        let Some(client_event_id) = client_event_id else {
+            return false;
+        };
+        let Some(index) = self
+            .outstanding_recovery_ids
+            .iter()
+            .position(|event_id| event_id == client_event_id)
+        else {
+            return false;
+        };
+        self.outstanding_recovery_ids.swap_remove(index);
+        self.active_default_response = true;
+        true
+    }
+}
+
+fn normalize_recovery_event(
+    event: RealtimeEvent,
+    session_kind: RealtimeSessionKind,
+    response_create_queue: &mut RealtimeResponseCreateQueue,
+) -> Option<RealtimeEvent> {
+    match event {
+        RealtimeEvent::CreateRejected {
+            client_event_id,
+            message,
+        } if session_kind == RealtimeSessionKind::V2
+            && response_create_queue.take_rejected_recovery(client_event_id.as_deref()) =>
+        {
+            warn!(?client_event_id, %message, "recovery response.create raced an active response");
+            None
+        }
+        RealtimeEvent::CreateRejected { message, .. } => Some(RealtimeEvent::Error(message)),
+        event => Some(event),
     }
 }
 
@@ -1022,6 +1100,24 @@ impl RealtimeConversationManager {
             .await
             .map_err(|_| CodexErr::InvalidRequest("conversation is not running".to_string()))?;
         Ok(())
+    }
+
+    pub(crate) async fn create_response(&self) -> CodexResult<()> {
+        let handoff = {
+            let guard = self.state.lock().await;
+            let Some(state) = guard.as_ref() else {
+                return Err(CodexErr::InvalidRequest(
+                    "conversation is not running".to_string(),
+                ));
+            };
+            state.handoff.clone()
+        };
+
+        handoff
+            .output_tx
+            .send(RealtimeOutbound::CreateResponseOnce)
+            .await
+            .map_err(|_| CodexErr::InvalidRequest("conversation is not running".to_string()))
     }
 
     pub(crate) async fn handoff_complete(&self) -> CodexResult<()> {
@@ -1776,6 +1872,13 @@ pub(crate) async fn handle_speech(
     }
 }
 
+pub(crate) async fn handle_create_response(sess: &Arc<Session>, sub_id: String) {
+    if let Err(err) = sess.conversation.create_response().await {
+        error!("failed to request realtime response: {err}");
+        send_conversation_error(sess, sub_id, err.to_string(), CodexErrorInfo::BadRequest).await;
+    }
+}
+
 pub(crate) async fn handle_close(sess: &Arc<Session>, sub_id: String) {
     end_realtime_conversation(sess, sub_id, RealtimeConversationEnd::Requested).await;
 }
@@ -1913,6 +2016,7 @@ async fn run_realtime_input_task(
                 let pending_outbound = background_agent_output
                     .as_ref()
                     .ok()
+                    .filter(|output| !matches!(output, RealtimeOutbound::CreateResponseOnce))
                     .cloned()
                     .map(RealtimePendingOutbound::Handoff)
                     .map(Box::new);
@@ -2132,6 +2236,7 @@ async fn handle_handoff_output(
                     .await
             }
             RealtimeOutbound::HandoffCompleteAck { .. } => Ok(()),
+            RealtimeOutbound::CreateResponseOnce => Ok(()),
         },
         RealtimeEventParser::FramelessBidi => match handoff_output {
             RealtimeOutbound::StandaloneHandoff { text, phase } => {
@@ -2199,6 +2304,7 @@ async fn handle_handoff_output(
                 .await
             }
             RealtimeOutbound::HandoffCompleteAck { .. } => Ok(()),
+            RealtimeOutbound::CreateResponseOnce => Ok(()),
         },
         RealtimeEventParser::RealtimeV2 => match handoff_output {
             RealtimeOutbound::StandaloneHandoff { text, phase: _ } => {
@@ -2276,6 +2382,9 @@ async fn handle_handoff_output(
                     .send_conversation_function_call_output(handoff_id, String::new())
                     .await
             }
+            RealtimeOutbound::CreateResponseOnce => {
+                return response_create_queue.create_once_if_idle(writer).await;
+            }
         },
     };
     if let Err(err) = result {
@@ -2294,6 +2403,9 @@ async fn handle_realtime_server_event(
     output_audio_state: &mut Option<OutputAudioState>,
     response_create_queue: &mut RealtimeResponseCreateQueue,
 ) -> anyhow::Result<()> {
+    let Some(event) = normalize_recovery_event(event, session_kind, response_create_queue) else {
+        return Ok(());
+    };
     let should_stop = match &event {
         RealtimeEvent::AudioOut(frame) => {
             match session_kind {
@@ -2416,6 +2528,9 @@ async fn handle_realtime_server_event(
             false
         }
         RealtimeEvent::Error(_) => true,
+        RealtimeEvent::CreateRejected { .. } => {
+            unreachable!("create rejections are normalized before event handling")
+        }
         RealtimeEvent::SessionUpdated {
             realtime_session_id,
             ..

@@ -6,6 +6,7 @@ use app_test_support::create_command_execution_sse_response;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCError;
@@ -21,6 +22,8 @@ use codex_app_server_protocol::ThreadRealtimeAppendTextParams;
 use codex_app_server_protocol::ThreadRealtimeAppendTextResponse;
 use codex_app_server_protocol::ThreadRealtimeAudioChunk;
 use codex_app_server_protocol::ThreadRealtimeClosedNotification;
+use codex_app_server_protocol::ThreadRealtimeCreateResponseParams;
+use codex_app_server_protocol::ThreadRealtimeCreateResponseResponse;
 use codex_app_server_protocol::ThreadRealtimeErrorNotification;
 use codex_app_server_protocol::ThreadRealtimeInitialItem;
 use codex_app_server_protocol::ThreadRealtimeItem;
@@ -583,6 +586,18 @@ impl RealtimeE2eHarness {
             })
             .await?;
         let _: ThreadRealtimeAppendSpeechResponse =
+            timeout(DEFAULT_TIMEOUT, self.mcp.read_response(request_id)).await??;
+        Ok(())
+    }
+
+    async fn create_response(&mut self, thread_id: String) -> Result<()> {
+        let request_id = self
+            .mcp
+            .send_thread_realtime_create_response_request(ThreadRealtimeCreateResponseParams {
+                thread_id,
+            })
+            .await?;
+        let _: ThreadRealtimeCreateResponseResponse =
             timeout(DEFAULT_TIMEOUT, self.mcp.read_response(request_id)).await??;
         Ok(())
     }
@@ -3111,6 +3126,136 @@ async fn websocket_v2_forwards_audio_and_text_between_client_and_sideband() -> R
                 && request["item"]["content"][0]["text"] == "[USER] hello"
         }),
         "sideband requests should include user text item: {requests:?}"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_v2_create_response_requests_one_correlated_upstream_frame() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut harness = RealtimeE2eHarness::new(
+        RealtimeTestVersion::V2,
+        no_main_loop_responses(),
+        realtime_sideband(vec![open_realtime_sideband_connection(vec![
+            vec![session_updated("sess_v2_recovery_create")],
+            vec![],
+        ])]),
+    )
+    .await?;
+
+    let started = harness.start_websocket_realtime().await?;
+    assert_v2_session_update(&harness.sideband_outbound_request(0).await)?;
+
+    harness.create_response(started.thread_id).await?;
+
+    let request = harness.sideband_outbound_request(1).await;
+    assert_eq!(request["type"], "response.create");
+    assert!(
+        request["event_id"]
+            .as_str()
+            .is_some_and(|event_id| event_id.starts_with("recovery-")),
+        "recovery response.create must carry its correlation id: {request}"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_response_without_running_realtime_is_accepted_then_reports_error() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut harness = RealtimeE2eHarness::new(
+        RealtimeTestVersion::V2,
+        no_main_loop_responses(),
+        realtime_sideband(Vec::new()),
+    )
+    .await?;
+
+    harness.create_response(harness.thread_id.clone()).await?;
+    let error = harness
+        .read_notification::<ErrorNotification>("error")
+        .await?;
+    assert_eq!(error.thread_id, harness.thread_id);
+    assert!(error.error.message.contains("conversation is not running"));
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_v2_create_response_skips_while_response_is_active() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut harness = RealtimeE2eHarness::new(
+        RealtimeTestVersion::V2,
+        no_main_loop_responses(),
+        realtime_sideband(vec![open_realtime_sideband_connection(vec![
+            vec![session_updated("sess_v2_recovery_active")],
+            vec![
+                json!({
+                    "type": "response.created",
+                    "response": {"id": "resp_active"}
+                }),
+                json!({
+                    "type": "response.output_text.delta",
+                    "delta": "response active"
+                }),
+            ],
+        ])]),
+    )
+    .await?;
+
+    let started = harness.start_websocket_realtime().await?;
+    harness.append_audio(started.thread_id.clone()).await?;
+    let transcript = harness
+        .read_notification::<ThreadRealtimeTranscriptDeltaNotification>(
+            "thread/realtime/transcript/delta",
+        )
+        .await?;
+    assert_eq!(transcript.delta, "response active");
+
+    harness.create_response(started.thread_id).await?;
+    assert!(
+        timeout(
+            Duration::from_millis(300),
+            harness.realtime_server.wait_for_request(0, 2),
+        )
+        .await
+        .is_err(),
+        "active recovery request must not emit or defer response.create"
+    );
+
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_v1_create_response_is_a_zero_send_noop() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut harness = RealtimeE2eHarness::new(
+        RealtimeTestVersion::V1,
+        no_main_loop_responses(),
+        realtime_sideband(vec![open_realtime_sideband_connection(vec![vec![
+            session_updated("sess_v1_recovery_noop"),
+        ]])]),
+    )
+    .await?;
+
+    let started = harness.start_websocket_realtime().await?;
+    harness.create_response(started.thread_id).await?;
+    assert!(
+        timeout(
+            Duration::from_millis(300),
+            harness.realtime_server.wait_for_request(0, 1),
+        )
+        .await
+        .is_err(),
+        "v1 recovery request must not emit an upstream frame"
     );
 
     harness.shutdown().await;

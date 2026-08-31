@@ -3,6 +3,7 @@ use crate::endpoint::realtime_websocket::protocol_common::parse_realtime_payload
 use crate::endpoint::realtime_websocket::protocol_common::parse_session_updated_event;
 use crate::endpoint::realtime_websocket::protocol_common::parse_transcript_delta_event;
 use crate::endpoint::realtime_websocket::protocol_common::parse_transcript_done_event;
+use codex_protocol::protocol::REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX;
 use codex_protocol::protocol::RealtimeAudioFrame;
 use codex_protocol::protocol::RealtimeEvent;
 use codex_protocol::protocol::RealtimeHandoffRequested;
@@ -70,12 +71,27 @@ pub(super) fn parse_realtime_event_v2(payload: &str) -> Option<RealtimeEvent> {
         "response.done" => Some(RealtimeEvent::ResponseDone(RealtimeResponseDone {
             response_id: parse_response_event_response_id(&parsed),
         })),
-        "error" => parse_error_event(&parsed),
+        "error" => parse_create_rejected_event(&parsed).or_else(|| parse_error_event(&parsed)),
         _ => {
             debug!("received unsupported realtime v2 event type: {message_type}, data: {payload}");
             None
         }
     }
+}
+
+fn parse_create_rejected_event(parsed: &Value) -> Option<RealtimeEvent> {
+    let error = parsed.get("error")?.as_object()?;
+    let message = error.get("message")?.as_str()?;
+    if !message.starts_with(REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX) {
+        return None;
+    }
+    Some(RealtimeEvent::CreateRejected {
+        client_event_id: error
+            .get("event_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        message: message.to_string(),
+    })
 }
 
 fn parse_response_event_response_id(parsed: &Value) -> Option<String> {

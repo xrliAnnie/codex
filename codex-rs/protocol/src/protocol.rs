@@ -421,6 +421,9 @@ pub struct RealtimeResponseDone {
     pub response_id: Option<String>,
 }
 
+pub const REALTIME_ACTIVE_RESPONSE_ERROR_PREFIX: &str =
+    "Conversation already has an active response in progress:";
+
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 pub enum RealtimeEvent {
     SessionUpdated {
@@ -442,6 +445,10 @@ pub enum RealtimeEvent {
     },
     HandoffRequested(RealtimeHandoffRequested),
     NoopRequested(RealtimeNoopRequested),
+    CreateRejected {
+        client_event_id: Option<String>,
+        message: String,
+    },
     Error(String),
 }
 
@@ -590,6 +597,9 @@ pub enum Op {
 
     /// Append speakable text to the running realtime conversation stream.
     RealtimeConversationSpeech(ConversationSpeechParams),
+
+    /// Request one response from the running realtime conversation stream.
+    RealtimeConversationCreateResponse,
 
     /// Close the running realtime conversation stream.
     RealtimeConversationClose,
@@ -915,6 +925,7 @@ impl Op {
             Self::RealtimeConversationAudio(_) => "realtime_conversation_audio",
             Self::RealtimeConversationText(_) => "realtime_conversation_text",
             Self::RealtimeConversationSpeech(_) => "realtime_conversation_speech",
+            Self::RealtimeConversationCreateResponse => "realtime_conversation_create_response",
             Self::RealtimeConversationClose => "realtime_conversation_close",
             Self::RealtimeConversationListVoices => "realtime_conversation_list_voices",
             Self::TurnInput { .. } => "turn_input",
