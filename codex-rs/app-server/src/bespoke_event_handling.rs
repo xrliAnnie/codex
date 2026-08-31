@@ -555,7 +555,7 @@ pub(crate) async fn apply_bespoke_event_handling(
                     ))
                     .await;
             }
-            RealtimeEvent::Error(message) => {
+            RealtimeEvent::Error(message) | RealtimeEvent::CreateRejected { message, .. } => {
                 let notification = ThreadRealtimeErrorNotification {
                     thread_id: conversation_id.to_string(),
                     message,

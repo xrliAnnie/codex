@@ -1,13 +1,16 @@
 use super::AGENT_FINAL_MESSAGE_PREFIX;
 use super::HANDOFF_STREAM_TRUNCATION_MARKER;
+use super::MAX_OUTSTANDING_RECOVERY_CREATES;
 use super::RealtimeHandoffState;
 use super::RealtimeInputTaskExit;
 use super::RealtimeOutbound;
 use super::RealtimePendingOutbound;
+use super::RealtimeResponseCreateQueue;
 use super::RealtimeSessionKind;
 use super::RealtimeStreamedItem;
 use super::classify_realtime_input_error;
 use super::classify_realtime_input_error_with_pending;
+use super::normalize_recovery_event;
 use super::realtime_delegation_from_handoff;
 use super::realtime_request_headers;
 use super::realtime_text_from_handoff_request;
@@ -20,6 +23,7 @@ use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::CodexResponseHandoffMode;
 use codex_protocol::protocol::ConversationTextParams;
 use codex_protocol::protocol::ConversationTextRole;
+use codex_protocol::protocol::RealtimeEvent;
 use codex_protocol::protocol::RealtimeHandoffRequested;
 use codex_protocol::protocol::RealtimeTranscriptEntry;
 use pretty_assertions::assert_eq;
@@ -27,6 +31,95 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
+
+#[test]
+fn recovery_correlation_survives_all_lifecycle_orderings() {
+    for lifecycle in ["created", "done", "cancelled"] {
+        let mut queue = RealtimeResponseCreateQueue::default();
+        queue.note_recovery_sent("recovery-known".to_string());
+
+        match lifecycle {
+            "created" => queue.mark_started(),
+            "done" | "cancelled" => assert!(!queue.mark_finished_state()),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(
+            queue.outstanding_recovery_ids,
+            vec!["recovery-known".to_string()],
+            "{lifecycle} must not clear recovery correlation"
+        );
+        assert_eq!(
+            normalize_recovery_event(
+                RealtimeEvent::CreateRejected {
+                    client_event_id: Some("recovery-known".to_string()),
+                    message: "active response".to_string(),
+                },
+                RealtimeSessionKind::V2,
+                &mut queue,
+            ),
+            None,
+            "matching rejection after {lifecycle} must be consumed"
+        );
+        assert!(queue.outstanding_recovery_ids.is_empty());
+        assert!(!queue.pending_create);
+        assert!(!queue.mark_finished_state());
+        assert!(!queue.pending_create);
+    }
+}
+
+#[test]
+fn recovery_rejection_requires_exact_v2_correlation() {
+    for client_event_id in [None, Some("recovery-other".to_string())] {
+        let mut queue = RealtimeResponseCreateQueue::default();
+        queue.note_recovery_sent("recovery-known".to_string());
+        assert_eq!(
+            normalize_recovery_event(
+                RealtimeEvent::CreateRejected {
+                    client_event_id,
+                    message: "active response".to_string(),
+                },
+                RealtimeSessionKind::V2,
+                &mut queue,
+            ),
+            Some(RealtimeEvent::Error("active response".to_string()))
+        );
+        assert_eq!(
+            queue.outstanding_recovery_ids,
+            vec!["recovery-known".to_string()]
+        );
+    }
+
+    let mut v1_queue = RealtimeResponseCreateQueue::default();
+    v1_queue.note_recovery_sent("recovery-known".to_string());
+    assert_eq!(
+        normalize_recovery_event(
+            RealtimeEvent::CreateRejected {
+                client_event_id: Some("recovery-known".to_string()),
+                message: "active response".to_string(),
+            },
+            RealtimeSessionKind::V1,
+            &mut v1_queue,
+        ),
+        Some(RealtimeEvent::Error("active response".to_string()))
+    );
+}
+
+#[test]
+fn recovery_create_never_defers_and_obeys_outstanding_cap() {
+    let mut active = RealtimeResponseCreateQueue::default();
+    active.mark_started();
+    assert!(!active.can_create_recovery());
+    assert!(!active.pending_create);
+
+    let mut capped = RealtimeResponseCreateQueue::default();
+    for index in 0..MAX_OUTSTANDING_RECOVERY_CREATES {
+        capped.note_recovery_sent(format!("recovery-{index}"));
+        capped.active_default_response = false;
+    }
+    assert!(!capped.can_create_recovery());
+    assert!(!capped.pending_create);
+}
 
 #[test]
 fn prefers_handoff_input_transcript_over_active_transcript() {

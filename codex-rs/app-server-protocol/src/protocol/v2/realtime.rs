@@ -344,6 +344,20 @@ pub struct ThreadRealtimeAppendSpeechParams {
 #[ts(export_to = "v2/")]
 pub struct ThreadRealtimeAppendSpeechResponse {}
 
+/// EXPERIMENTAL - request one response from thread realtime.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadRealtimeCreateResponseParams {
+    pub thread_id: String,
+}
+
+/// EXPERIMENTAL - response for requesting one realtime response.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ThreadRealtimeCreateResponseResponse {}
+
 /// EXPERIMENTAL - stop thread realtime.
 #[derive(Serialize, Deserialize, Debug, Default, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

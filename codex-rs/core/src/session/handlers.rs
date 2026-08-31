@@ -1,5 +1,6 @@
 use crate::realtime_conversation::handle_audio as handle_realtime_conversation_audio;
 use crate::realtime_conversation::handle_close as handle_realtime_conversation_close;
+use crate::realtime_conversation::handle_create_response as handle_realtime_conversation_create_response;
 use crate::realtime_conversation::handle_speech as handle_realtime_conversation_speech;
 use crate::realtime_conversation::handle_start as handle_realtime_conversation_start;
 use crate::realtime_conversation::handle_text as handle_realtime_conversation_text;
@@ -563,6 +564,10 @@ pub(super) async fn submission_loop(
                 }
                 Op::RealtimeConversationSpeech(params) => {
                     handle_realtime_conversation_speech(&sess, sub.id.clone(), params).await;
+                    false
+                }
+                Op::RealtimeConversationCreateResponse => {
+                    handle_realtime_conversation_create_response(&sess, sub.id.clone()).await;
                     false
                 }
                 Op::RealtimeConversationClose => {

@@ -1011,6 +1011,12 @@ client_request_definitions! {
         serialization: thread_id(params.thread_id),
         response: v2::ThreadRealtimeAppendSpeechResponse,
     },
+    #[experimental("thread/realtime/createResponse")]
+    ThreadRealtimeCreateResponse => "thread/realtime/createResponse" {
+        params: v2::ThreadRealtimeCreateResponseParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadRealtimeCreateResponseResponse,
+    },
     #[experimental("thread/realtime/stop")]
     ThreadRealtimeStop => "thread/realtime/stop" {
         params: v2::ThreadRealtimeStopParams,
@@ -4145,6 +4151,27 @@ mod tests {
                 "params": {
                     "threadId": "thr_123",
                     "text": "Short voice update"
+                }
+            }),
+            serde_json::to_value(&request)?,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn serialize_thread_realtime_create_response() -> Result<()> {
+        let request = ClientRequest::ThreadRealtimeCreateResponse {
+            request_id: RequestId::Integer(11),
+            params: v2::ThreadRealtimeCreateResponseParams {
+                thread_id: "thr_123".to_string(),
+            },
+        };
+        assert_eq!(
+            json!({
+                "method": "thread/realtime/createResponse",
+                "id": 11,
+                "params": {
+                    "threadId": "thr_123"
                 }
             }),
             serde_json::to_value(&request)?,
